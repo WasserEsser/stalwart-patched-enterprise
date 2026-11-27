@@ -3,7 +3,9 @@
 # toml: mint a licence, require acceptance at runtime, and require the original
 #   image (if given) to reject that same licence. 0.9.x - 0.11.x, where the
 #   licence sits in a plain config.toml.
-# json: structural check plus a boot. 0.16.x and up, which read config.json.
+# json: structural check, then install a licence over the management API and
+#   require the server to report it valid, with the original image required to
+#   reject the same key. 0.16.x and up, which read config.json.
 # structural: key replacement only. For releases whose licence is not set
 #   through the config shipped here: 0.9.x - 0.10.x (a TOML schema this script
 #   does not ship) and 0.12.x - 0.15.x (registry, and no config.json to boot
@@ -53,26 +55,124 @@ if [ "$MODE" = "structural" ]; then
 fi
 
 if [ "$MODE" = "json" ]; then
-    echo '{"@type":"RocksDb","path":"/var/lib/stalwart/data"}' > "$TMP/config.json"
-    mkdir -p "$TMP/data"
-    chmod 755 "$TMP"      # the image runs as its own uid and must reach the mounts
-    chmod 777 "$TMP/data"
-    CID2=$(docker run -d --entrypoint "$BINARY" \
-        -e STALWART_HOSTNAME=mail.example.com \
-        -v "$TMP/config.json":/etc/stalwart/config.json:ro,Z \
-        -v "$TMP/data":/var/lib/stalwart:Z \
-        "$IMAGE" --config /etc/stalwart/config.json) || fail "cannot start $IMAGE"
-    CIDS="$CIDS $CID2"
-    for _ in $(seq 1 15); do
-        [ "$(docker inspect --format '{{.State.Status}}' "$CID2" 2>/dev/null)" = "running" ] || break
-        sleep 2
+    for dep in docker curl python3; do
+        command -v "$dep" >/dev/null 2>&1 || { echo "Error: '$dep' is not installed."; exit 2; }
     done
-    if [ "$(docker inspect --format '{{.State.Status}}' "$CID2" 2>/dev/null)" != "running" ]; then
-        docker logs "$CID2" 2>&1 | tail -20
-        fail "the patched server did not stay running"
+    KEY=$("$REPO/generate-license.sh" --domain example.com --quiet) || fail "cannot generate a licence"
+    [ -n "$KEY" ] || fail "empty licence"
+    CLI_IMAGE="${STALWART_CLI_IMAGE:-ghcr.io/stalwartlabs/cli:2.0.0}"
+
+    # Boot in recovery mode with a pinned administrator, install the licence over
+    # the management API, then restart and read the verdict from the server's own
+    # log. Recovery mode is what opens a plain HTTP listener on a clean store,
+    # and since 1.x the CLI is a separate image rather than part of the server.
+    registry_check() {   # $1 image, $2 accept|reject, $3 label
+        local img="$1" expect="$2" label="$3"
+        local dir="$TMP/reg-$label" pw="PatchCheck-$$-$RANDOM" port url cid out
+        mkdir -p "$dir/data"
+        chmod 755 "$TMP" "$dir"
+        chmod 777 "$dir/data"
+        printf '{"@type":"RocksDb","path":"/var/lib/stalwart/data"}' > "$dir/config.json"
+        chmod 644 "$dir/config.json"
+
+        cid=$(docker run -d --entrypoint "$BINARY" \
+            -e STALWART_RECOVERY_MODE=1 \
+            -e STALWART_RECOVERY_ADMIN="admin:$pw" \
+            -e STALWART_HOSTNAME=mail.example.com \
+            -p 127.0.0.1::8080 \
+            -v "$dir/config.json":/etc/stalwart/config.json:ro,Z \
+            -v "$dir":/var/lib/stalwart:Z \
+            "$img" --config /etc/stalwart/config.json) || { echo "ERROR: cannot start $img"; return 1; }
+        CIDS="$CIDS $cid"
+
+        url=""
+        for _ in $(seq 1 30); do
+            port=$(docker port "$cid" 8080/tcp 2>/dev/null | head -1 | sed 's/.*://')
+            if [ -n "$port" ] && curl -fsS -o /dev/null "http://127.0.0.1:$port/admin" 2>/dev/null; then
+                url="http://127.0.0.1:$port"
+                break
+            fi
+            sleep 1
+        done
+        if [ -z "$url" ]; then
+            docker logs "$cid" 2>&1 | tail -20
+            echo "ERROR: $img did not open its management listener"
+            return 1
+        fi
+
+        # A domain is required because SystemSettings cannot carry a
+        # defaultDomainId without one, and defaultHostname decides which
+        # registered domain the licence is checked against.
+        python3 - "$KEY" > "$dir/plan.ndjson" <<'PY'
+import json, sys
+for op in (
+    {"@type": "upsert", "object": "Domain", "matchOn": ["name"], "value": {"#dom": {
+        "name": "example.com", "certificateManagement": {"@type": "Manual"},
+        "dkimManagement": {"@type": "Manual"}, "dnsManagement": {"@type": "Manual"},
+        "subAddressing": {"@type": "Enabled"}}}},
+    {"@type": "update", "object": "SystemSettings", "value": {
+        "defaultHostname": "mail.example.com", "defaultDomainId": "#dom"}},
+    {"@type": "update", "object": "Enterprise", "value": {
+        "licenseKey": {"@type": "Value", "secret": sys.argv[1]}}},
+):
+    print(json.dumps(op))
+PY
+
+        if ! out=$(docker run --rm -i --user 0:0 --network host -e HOME=/root \
+                -e STALWART_URL="$url" -e STALWART_USER=admin -e STALWART_PASSWORD="$pw" \
+                "$CLI_IMAGE" apply --stdin < "$dir/plan.ndjson" 2>&1); then
+            printf '%s\n' "$out" | sed 's/^/    /'
+            echo "ERROR: could not install the licence into $img"
+            return 1
+        fi
+        if ! out=$(docker run --rm --user 0:0 --network host -e HOME=/root \
+                -e STALWART_URL="$url" -e STALWART_USER=admin -e STALWART_PASSWORD="$pw" \
+                "$CLI_IMAGE" create Action/ReloadSettings --json '{}' 2>&1); then
+            printf '%s\n' "$out" | sed 's/^/    /'
+            echo "ERROR: ReloadSettings failed on $img"
+            return 1
+        fi
+
+        # The verdict is logged at startup, so restart and read the server's own
+        # words rather than trusting apply's exit status.
+        docker restart "$cid" >/dev/null
+        sleep 10
+        # The console tracer colourises its output, so strip ANSI before
+        # matching: the escapes sit between a field name and its value.
+        out=$(docker logs "$cid" 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
+
+        if [ "$expect" = "accept" ]; then
+            if grep -qi 'Failed to validate license key' <<< "$out"; then
+                printf '%s\n' "$out" | grep -i 'licen' | tail -5
+                echo "ERROR: the patched server rejected our licence"
+                return 1
+            fi
+            if ! grep -qi 'license key is valid' <<< "$out"; then
+                printf '%s\n' "$out" | grep -i 'licen' | tail -5
+                echo "ERROR: the server never reported the licence as valid"
+                return 1
+            fi
+            if ! grep -qF 'domain = "example.com"' <<< "$out"; then
+                printf '%s\n' "$out" | grep -i 'licen' | tail -5
+                echo "ERROR: the licence was accepted for the wrong domain"
+                return 1
+            fi
+            echo "  licence accepted at runtime: $(printf '%s\n' "$out" | grep -i 'license key is valid' | head -1 | sed 's/.*details = "//; s/",.*//')"
+        else
+            if ! grep -qi 'Failed to validate license key' <<< "$out"; then
+                printf '%s\n' "$out" | grep -i 'licen' | tail -5
+                echo "ERROR: the unpatched image accepted the licence; the check would be vacuous"
+                return 1
+            fi
+            echo "  control: the unpatched image rejects the same licence"
+        fi
+        return 0
+    }
+
+    registry_check "$IMAGE" accept patched || fail "licence acceptance failed for $IMAGE"
+    if [ -n "$ORIGINAL" ]; then
+        registry_check "$ORIGINAL" reject original || fail "the control check failed"
     fi
-    echo "  patched server boots and stays running"
-    echo "  note: licence acceptance is not asserted for 0.12.x+ (registry, set via the admin API)"
     echo "PATCH_OK: $IMAGE ($BINARY, mode=$MODE)"
     exit 0
 fi

@@ -39,7 +39,7 @@ To patch a binary directly instead of building an image:
 
 | Range | Status |
 |---|---|
-| 0.9.0 – 0.16.23 | supported, both Docker Hub repos, x86-64 and aarch64 |
+| 0.9.0 – 1.2.1 | supported, both Docker Hub repos, x86-64 and aarch64 |
 | 0.3.0 – 0.8.5 | not applicable: no `license.rs`, so no key to replace |
 
 The key is identical in every supported build and appears exactly once as two
@@ -56,11 +56,13 @@ images still run as root (and ship no `setcap`) while 0.16.x runs unprivileged,
 so CI reads the user from the image rather than assuming it.
 
 What CI asserts depends on what each release supports: 0.11.x by booting the
-patched server and requiring it to accept a licence (its licence lives in a plain
-`config.toml`, whose schema is the one shipped here); 0.16.x and up by booting
-with a `config.json`; and 0.9.0 - 0.10.x plus 0.12.x - 0.15.x by key replacement
-alone, since their config schema is not the one shipped here and their licence
-lives in the registry, where no key can be asserted at runtime.
+patched server with a licence in its `config.toml` and requiring it to be
+accepted; 0.16.x and up by booting in recovery mode, installing the licence over
+the management API and requiring the server to log it as valid; and 0.9.0 -
+0.10.x plus 0.12.x - 0.15.x by key replacement alone, since their config schema
+is not the one shipped here and their licence lives in the registry. Every
+runtime assertion also boots the unpatched image with the same licence and
+requires it to be rejected.
 
 ## Files
 
